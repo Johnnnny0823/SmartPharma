@@ -1,35 +1,83 @@
 const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
-const cors = require('cors');
-const { exec } = require('child_process');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 
 const app = express();
 const port = 3000;
 
-app.use(cors());
-app.use(express.json({ limit: '50mb' })); // Allow large requests for base64 images
-app.use(express.static(__dirname)); // 讓伺服器可以直接提供 HTML 等靜態網頁檔案
+const localHosts = new Set(['localhost:' + port, '127.0.0.1:' + port]);
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'DENY');
+    const host = req.get('host');
+    if (!localHosts.has(host)) return res.sendStatus(403);
+    const origin = req.get('origin');
+    const isRead = req.method === 'GET' || req.method === 'HEAD';
+    if ((!isRead || origin) && origin !== 'http://' + host) return res.sendStatus(403);
+    next();
+});
+app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+});
+app.use(express.json({ limit: '10mb' }));
+for (const [route, file] of Object.entries({
+    '/': 'index.html',
+    '/index.html': 'index.html',
+    '/script.js': 'script.js',
+    '/style_final.css': 'style_final.css',
+})) {
+    app.get(route, (req, res) => res.sendFile(file, { root: __dirname }));
+}
 
-const db = new sqlite3.Database('./database.sqlite', sqlite3.OPEN_READWRITE, (err) => {
+const db = new sqlite3.Database(path.join(__dirname, 'database.sqlite'), sqlite3.OPEN_READWRITE, (err) => {
     if (err) console.error(err.message);
     else console.log('Connected to the SQLite database.');
 });
 
-// 處理未捕捉到的例外，防止伺服器閃退
-process.on('uncaughtException', (err) => {
-    console.error('Uncaught Exception:', err);
-});
+// Keep reset and write batches from overlapping. Reads use a separate connection.
+let pendingWrite = Promise.resolve();
+function queueWrite(operation) {
+    const result = pendingWrite.then(operation);
+    pendingWrite = result.catch(() => {});
+    return result;
+}
+
+async function writeBatch(operation) {
+    await queueWrite(async () => {
+        const connection = await new Promise((resolve, reject) => {
+            const writer = new sqlite3.Database(path.join(__dirname, 'database.sqlite'), sqlite3.OPEN_READWRITE,
+                error => error ? reject(error) : resolve(writer));
+        });
+        const run = promisify(connection.run.bind(connection));
+        try {
+            await run('BEGIN IMMEDIATE');
+            try {
+                await operation(run);
+                await run('COMMIT');
+            } catch (error) {
+                await run('ROLLBACK');
+                throw error;
+            }
+        } finally {
+            await promisify(connection.close.bind(connection))();
+        }
+    });
+}
 
 // GET /api/inventory
 app.get('/api/inventory', (req, res) => {
     try {
         db.all(`SELECT * FROM inventory`, [], (err, rows) => {
-            if (err) return res.status(500).json({ error: err.message });
+            if (err) return res.status(500).json({ error: 'Request failed' });
             const data = rows.map(r => ({...r, rxOnly: r.rxOnly === 1}));
             res.json(data);
         });
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        res.status(500).json({ error: 'Request failed' });
     }
 });
 
@@ -37,7 +85,7 @@ app.get('/api/inventory', (req, res) => {
 app.get('/api/requests', (req, res) => {
     try {
         db.all(`SELECT * FROM requests`, [], (err, rows) => {
-            if (err) return res.status(500).json({ error: err.message });
+            if (err) return res.status(500).json({ error: 'Request failed' });
             const data = rows.map(r => {
                 const out = {...r, from: r.from_station, to: r.to_station};
                 delete out.from_station;
@@ -47,66 +95,48 @@ app.get('/api/requests', (req, res) => {
             res.json(data);
         });
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        res.status(500).json({ error: 'Request failed' });
     }
 });
 
-// POST /api/syncInventory
-app.post('/api/syncInventory', (req, res) => {
-    try {
-        const inventory = req.body;
-        if (!Array.isArray(inventory)) {
-            return res.status(400).json({ error: 'Invalid format: expected array' });
-        }
-        db.serialize(() => {
-            db.run('BEGIN TRANSACTION');
-            const stmt = db.prepare(`INSERT OR REPLACE INTO inventory (drugCode, drugChineseName, drugEnglishName, price, rxOnly, atcCode, dosageForm, singleCompoundFlag, manufacturer, temperatureReq, stock_DEYI, stock_FUXING_HC, stock_KAO_CLINIC, stock_SHISHENG_FX, stock_GREAT_TREE, stock_SHISHENG_KZ, stock_ZISHENG) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-            for (const item of inventory) {
-                stmt.run(
-                    item.drugCode, item.drugChineseName, item.drugEnglishName, item.price || 0, item.rxOnly ? 1 : 0, item.atcCode, item.dosageForm, item.singleCompoundFlag, item.manufacturer, item.temperatureReq,
-                    item.stock_DEYI || 0, item.stock_FUXING_HC || 0, item.stock_KAO_CLINIC || 0, item.stock_SHISHENG_FX || 0, item.stock_GREAT_TREE || 0, item.stock_SHISHENG_KZ || 0, item.stock_ZISHENG || 0
-                );
-            }
-            stmt.finalize();
-            db.run('COMMIT', (err) => {
-                if (err) return res.status(500).json({ error: err.message });
-                res.json({ status: 'success' });
-            });
-        });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
+app.post('/api/syncInventory', async (req, res) => {
+    const inventory = req.body;
+    if (!Array.isArray(inventory) || inventory.some(item => !item || Array.isArray(item) || typeof item !== 'object')) {
+        return res.status(400).json({ error: 'Expected an array of objects' });
     }
+    await writeBatch(async run => {
+        for (const item of inventory) {
+            await run(`INSERT OR REPLACE INTO inventory (drugCode, drugChineseName, drugEnglishName, price, rxOnly, atcCode, dosageForm, singleCompoundFlag, manufacturer, temperatureReq, stock_DEYI, stock_FUXING_HC, stock_KAO_CLINIC, stock_SHISHENG_FX, stock_GREAT_TREE, stock_SHISHENG_KZ, stock_ZISHENG) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [item.drugCode, item.drugChineseName, item.drugEnglishName, item.price || 0, item.rxOnly ? 1 : 0, item.atcCode, item.dosageForm, item.singleCompoundFlag, item.manufacturer, item.temperatureReq,
+                    item.stock_DEYI || 0, item.stock_FUXING_HC || 0, item.stock_KAO_CLINIC || 0, item.stock_SHISHENG_FX || 0, item.stock_GREAT_TREE || 0, item.stock_SHISHENG_KZ || 0, item.stock_ZISHENG || 0]);
+        }
+    });
+    res.json({ status: 'success' });
 });
 
-// POST /api/syncRequests
-app.post('/api/syncRequests', (req, res) => {
-    try {
-        const requests = req.body;
-        if (!Array.isArray(requests)) {
-            return res.status(400).json({ error: 'Invalid format: expected array' });
-        }
-        db.serialize(() => {
-            db.run('BEGIN TRANSACTION');
-            // Clear requests table and re-insert to keep it perfectly synced with frontend
-            db.run('DELETE FROM requests');
-            const stmt = db.prepare(`INSERT INTO requests (id, date, from_station, to_station, item, drugCode, qty, status, targetTime, relatedReserveId, dispatchTime, logisticsCondition, payment, pickupTime, paidStatus, price, prescriptionImg, prescriptionStatus) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-            for (const reqItem of requests) {
-                stmt.run(reqItem.id, reqItem.time || reqItem.date, reqItem.from, reqItem.to, reqItem.item, reqItem.drugCode || null, reqItem.qty, reqItem.status, reqItem.targetTime || null, reqItem.relatedReserveId || null, reqItem.dispatchTime || null, reqItem.logisticsCondition || null, reqItem.payment || null, reqItem.pickupTime || null, reqItem.paidStatus || null, reqItem.price || 0, reqItem.prescriptionImg || null, reqItem.prescriptionStatus || null);
-            }
-            stmt.finalize();
-            db.run('COMMIT', (err) => {
-                if (err) return res.status(500).json({ error: err.message });
-                res.json({ status: 'success' });
-            });
-        });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
+app.post('/api/syncRequests', async (req, res) => {
+    const requests = req.body;
+    if (!Array.isArray(requests) || requests.some(item => !item || Array.isArray(item) || typeof item !== 'object')) {
+        return res.status(400).json({ error: 'Expected an array of objects' });
     }
+    await writeBatch(async run => {
+        await run('DELETE FROM requests');
+        for (const reqItem of requests) {
+            await run(`INSERT INTO requests (id, date, from_station, to_station, item, drugCode, qty, status, targetTime, relatedReserveId, dispatchTime, logisticsCondition, payment, pickupTime, paidStatus, price, prescriptionImg, prescriptionStatus) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [reqItem.id, reqItem.time || reqItem.date, reqItem.from, reqItem.to, reqItem.item, reqItem.drugCode || null, reqItem.qty, reqItem.status,
+                    reqItem.targetTime || null, reqItem.relatedReserveId || null, reqItem.dispatchTime || null, reqItem.logisticsCondition || null, reqItem.payment || null, reqItem.pickupTime || null,
+                    reqItem.paidStatus || null, reqItem.price || 0, reqItem.prescriptionImg || null, reqItem.prescriptionStatus || null]);
+        }
+    });
+    res.json({ status: 'success' });
 });
 
 // GET /api/disease-seasonal?county=桃園市&years=5
 // 讀取 fetch_cdc_data.py 寫入的 disease_monthly，算出各疾病每月平均就診人次與占全年比例
 app.get('/api/disease-seasonal', (req, res) => {
+    if (req.query.county !== undefined && typeof req.query.county !== 'string') {
+        return res.status(400).json({ error: 'Invalid county' });
+    }
     const county = (req.query.county || '').trim();
     const yearsWanted = Math.min(Math.max(parseInt(req.query.years, 10) || 5, 1), 20);
     const thisYear = new Date().getFullYear();
@@ -172,25 +202,25 @@ app.get('/api/disease-seasonal', (req, res) => {
         if (/no such table/.test(err.message)) {
             return res.json({ available: false, reason: 'not_fetched' });
         }
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Request failed' });
     });
 });
 
-// POST /api/reset
-app.post('/api/reset', (req, res) => {
-    try {
-        exec('node init_db.js', (error, stdout, stderr) => {
-            if (error) {
-                console.error('Error resetting database:', error);
-                return res.status(500).json({ error: error.message });
-            }
-            res.json({ status: 'success', message: 'Database reset successfully' });
-        });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
+app.post('/api/reset', async (req, res) => {
+    await queueWrite(() => promisify(execFile)(
+        process.execPath, [path.join(__dirname, 'init_db.js')], { cwd: __dirname, timeout: 15000 },
+    ));
+    res.json({ status: 'success', message: 'Database reset successfully' });
 });
 
-app.listen(port, '0.0.0.0', () => {
-    console.log(`Server listening on port ${port} (Available on network IP)`);
+app.use((error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    if (error.status === 413) return res.status(413).json({ error: 'Request too large' });
+    if (error.status === 400) return res.status(400).json({ error: 'Invalid JSON' });
+    console.error('Request failed:', error.code || error.name);
+    return res.status(500).json({ error: 'Request failed' });
+});
+
+app.listen(port, '127.0.0.1', () => {
+    console.log(`Demo listening at http://127.0.0.1:${port}`);
 });

@@ -112,7 +112,7 @@ python fetch_cdc_data.py --offline  # 不連網，用 cdc_raw/ 上次下載的�
 node server.js
 ```
 
-打開 http://localhost:3000/index.html ，選擇角色登入即可體驗。後台也可以呼叫 `POST /api/reset` 把資料庫重設回初始狀態。
+打開 http://127.0.0.1:3000/index.html ，選擇角色即可體驗。本機展示只監聽 loopback，頁面內的同步與重設請求需從同一來源送出。角色切換為展示用途，請使用合成資料。
 
 介面上的「自動讀取 API」天氣模式使用 Open-Meteo，不需要金鑰。另外的 `fetch_weather_data.py` 會抓中央氣象署的鄉鎮天氣預報並輸出成 SQL；使用前先到[中央氣象署開放資料平台](https://opendata.cwa.gov.tw/index)申請授權碼，填入 `CWA_API_KEY`。
 
